@@ -1,0 +1,483 @@
+#!/usr/bin/env bash
+#
+# sliver - Git repository slice manager
+#
+# Manages git repositories with sparse-checkout to maintain a curated
+# slice of remote repositories based on declarative configuration.
+
+set -eEuo pipefail
+
+# readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
+# readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly CONFIG_FILE="$(pwd)/.sliver.toml"
+
+# Color output support
+if [[ -t 1 ]]; then
+    readonly COLOR_RESET='\033[0m'
+    readonly COLOR_RED='\033[0;31m'
+    readonly COLOR_GREEN='\033[0;32m'
+    readonly COLOR_YELLOW='\033[0;33m'
+    readonly COLOR_BLUE='\033[0;34m'
+else
+    readonly COLOR_RESET=''
+    readonly COLOR_RED=''
+    readonly COLOR_GREEN=''
+    readonly COLOR_YELLOW=''
+    readonly COLOR_BLUE=''
+fi
+
+#######################################
+# Print error message to stderr and exit
+# Arguments:
+#   $@ - Error message
+# Returns:
+#   Exit 1
+#######################################
+die() {
+    echo -e "${COLOR_RED}error${COLOR_RESET} $*" >&2
+    exit 1
+}
+
+#######################################
+# Print warning message
+# Arguments:
+#   $@ - Warning message
+#######################################
+warning() {
+    echo -e "${COLOR_YELLOW}warning${COLOR_RESET} $*" >&2
+}
+
+#######################################
+# Print informational message
+# Arguments:
+#   $@ - Info message
+#######################################
+info() {
+    echo -e "${COLOR_BLUE}info${COLOR_RESET} $*"
+}
+
+#######################################
+# Print success message
+# Arguments:
+#   $@ - Success message
+#######################################
+success() {
+    echo -e "${COLOR_GREEN}info${COLOR_RESET} $*"
+}
+
+#######################################
+# Resolve a repository value to a full git URL
+# Arguments:
+#   $1 - Repository value (either full URL or GitHub shorthand)
+# Outputs:
+#   Full git URL
+#######################################
+resolve_repo_url() {
+    local repo="$1"
+
+    # Check if repo is already a full URL (contains ://) or SSH URL (starts with git@)
+    if [[ "$repo" == *"://"* ]] || [[ "$repo" == git@* ]]; then
+        printf '%s\n' "$repo"
+    else
+        # GitHub shorthand: owner/repo -> https://github.com/owner/repo.git
+        printf 'https://github.com/%s.git\n' "$repo"
+    fi
+}
+
+#######################################
+# Display usage information
+#######################################
+usage() {
+    cat <<EOF
+Usage: sliver <command> [options]
+
+Git repository slice manager using git with sparse-checkout.
+
+Commands:
+    sync [name]     Synchronize library with .sliver.toml
+                    If [name] is provided, sync only that library
+
+Configuration:
+    The .sliver.toml file defines all documentation sources.
+
+Example .sliver.toml:
+    # Declare a name for the source
+    [wezterm]
+    # Point it to a GitHub repo (shorthand or full URL)
+    repo = "wezterm/wezterm"
+    # Include directories, files, or gitignore-style patterns
+    include = ["docs", "README.md"]
+
+    # Full HTTPS URL
+    [internal-docs]
+    repo = "https://gitlab.internal.com/team/docs.git"
+    include = ["guides"]
+
+    # SSH URL
+    [private-skills]
+    repo = "git@github.com:myorg/agent-skills.git"
+    include = ["skills"]
+
+    # Gitignore-style patterns for file-type filtering
+    [filtered-docs]
+    repo = "org/project"
+    include = ["docs/**/*.md", "*.rst"]
+
+    # Merge strategy: keep local edits on sync
+    [custom-skills]
+    repo = "myorg/skills"
+    include = ["skills/"]
+    keep = "ours"
+
+For more information, see the project documentation.
+EOF
+}
+
+#######################################
+# Verify yq is installed and is mikefarah/yq
+#######################################
+verify_yq() {
+    if ! command -v yq &>/dev/null; then
+        die "yq is not installed, see instructions at https://github.com/mikefarah/yq"
+    fi
+
+    # Check if this is mikefarah/yq by testing TOML support
+    # Try to parse a simple TOML string
+    if ! echo 'test = "value"' | yq -oy '.test' &>/dev/null; then
+        die "wrong version of yq installed, sliver requires mikefarah/yq"
+    fi
+}
+
+#######################################
+# Get list of sections from config
+# Arguments:
+#   None (reads from CONFIG_FILE)
+# Outputs:
+#   Section names, one per line
+# Returns:
+#   0 on success, 1 if config file not found or on error
+#######################################
+get_config_sections() {
+    [[ -f "${CONFIG_FILE}" ]] ||
+        die "configuration file not found: ${CONFIG_FILE}"
+    yq -oy 'keys | .[]' "${CONFIG_FILE}"
+}
+
+#######################################
+# Get value for a specific section and key
+# Arguments:
+#   $1 - Section name
+#   $2 - Key name
+# Outputs:
+#   Value for the key (pipe-separated if array)
+# Returns:
+#   0 on success, 1 if value not found or on error
+#######################################
+get_config_value() {
+    local section="$1"
+    local key="$2"
+    local query value
+
+    # Validate inputs
+    if [[ -z "$section" || -z "$key" ]]; then
+        printf 'Error: section and key are required\n' >&2
+        return 1
+    fi
+
+    # Build the query path
+    query=".[\"${section}\"][\"${key}\"]"
+
+    # Check if the path exists and determine if it's an array
+    if ! yq -oy "${query} | type" "$CONFIG_FILE" &>/dev/null; then
+        return 1
+    fi
+
+    # Get value, handling arrays with native yq join
+    value=$(yq -oy "
+        ${query} |
+        (select(type == \"!!seq\") | join(\"|\")) //
+        (select(type != \"!!seq\") | .)
+    " "$CONFIG_FILE" 2>/dev/null)
+
+    # Return success if we got a non-null value
+    if [[ -n "$value" && "$value" != "null" ]]; then
+        printf '%s\n' "$value"
+        return 0
+    fi
+
+    return 1
+}
+
+#######################################
+# Clone a repository
+# Arguments:
+#   $1 - Library name/directory
+#   $2 - Repository value (format: "user/repo" or full URL)
+#######################################
+clone_library() {
+    local name="$1"
+    local repo="$2"
+    local url
+    url="$(resolve_repo_url "$repo")"
+
+    info "cloning: ${name} (${repo})"
+
+    git clone --filter=blob:none --no-checkout --depth 1 "$url" "$name" &>/dev/null ||
+        die "failed to clone repository: ${name}"
+}
+
+#######################################
+# Configure remote origin url for a library
+# Arguments:
+#   $1 - Library name/directory
+#   $2 - Repository value (format: "user/repo" or full URL)
+#######################################
+configure_repo_url() {
+    local library="$1"
+    local repo="$2"
+    local url
+
+    # No repo
+    [[ -n "$repo" ]] ||
+        die "no repo specified for ${library}"
+
+    url="$(resolve_repo_url "$repo")"
+
+    # Set the repo remote origin url
+    git -C "$library" remote set-url origin "$url" ||
+        die "failed to set remote url for: ${library}"
+}
+
+#######################################
+# Configure sparse-checkout for a library
+# Arguments:
+#   $1 - Library name/directory
+#   $2 - Pipe-separated list of paths
+# Returns:
+#   0 on success, 1 on error
+#######################################
+configure_sparse_checkout() {
+    local library="$1"
+    local include="$2"
+    local -a patterns
+    local -a processed_patterns
+
+    # No library
+    [[ -d "$library" ]] ||
+        die "library directory not found: ${library}"
+
+    # No includes
+    [[ -n "$include" ]] ||
+        warning "no include specified for ${library}"
+
+    # Convert pipe-separated paths to array
+    IFS='|' read -ra patterns <<<"$include"
+
+    # Process each pattern: prepend / only for plain names (no globs, no leading /)
+    processed_patterns=()
+    for pattern in "${patterns[@]}"; do
+        if [[ "$pattern" == /* ]]; then
+            # Already root-anchored, leave it alone
+            processed_patterns+=("$pattern")
+        elif [[ "$pattern" == *'*'* ]] || [[ "$pattern" == *'?'* ]] || [[ "$pattern" == *'['* ]]; then
+            # Contains glob characters, leave it alone to preserve semantics
+            processed_patterns+=("$pattern")
+        else
+            # Plain directory or file name, root-anchor it
+            processed_patterns+=("/$pattern")
+        fi
+    done
+
+    info "initializing: ${library}"
+
+    # Initialize and configure sparse-checkout
+    git -C "$library" sparse-checkout init --no-cone ||
+        die "failed to initialize sparse-checkout for ${library}"
+
+    git -C "$library" sparse-checkout set "${processed_patterns[@]}" ||
+        die "failed to set sparse-checkout patterns for ${library}"
+}
+
+#######################################
+# Validate keep value
+# Arguments:
+#   $1 - Library name (for error messages)
+#   $2 - Keep value to validate
+# Returns:
+#   0 on success, exits on invalid value
+#######################################
+validate_keep_value() {
+    local library="$1"
+    local keep="$2"
+
+    if [[ -n "$keep" && "$keep" != "ours" && "$keep" != "theirs" ]]; then
+        die "invalid keep value '${keep}' for ${library}; must be 'ours' or 'theirs'"
+    fi
+}
+
+#######################################
+# Synchronize a single library with config
+# Arguments:
+#   $1 - Library name from config
+#######################################
+sync_library() {
+    local name="$1"
+    local repo include keep
+
+    repo="$(get_config_value "$name" "repo" || echo "")"
+    include="$(get_config_value "$name" "include" || echo "")"
+    keep="$(get_config_value "$name" "keep" || echo "")"
+
+    [[ -z "$repo" ]] && die "no 'repo' specified for section [${name}]"
+
+    # Validate keep value if provided
+    validate_keep_value "$name" "$keep"
+
+    # Check if library exists
+    if [[ ! -d "$name" ]]; then
+        # Library doesn't exist, clone it
+        clone_library "${name}" "${repo}"
+        configure_sparse_checkout "${name}" "${include}"
+        (
+            cd "${name}" || die "failed to enter library directory: ${name}"
+            git checkout &>/dev/null || die "failed to checkout library: ${name}"
+            success "installed: ${name}"
+        )
+    else
+        # Library exists, check if it's a git repo
+        if [[ ! -d "${name}/.git" ]]; then
+            warning "library directory ${name} is not a git repo, skipping"
+        else
+            configure_repo_url "${name}" "${repo}"
+            configure_sparse_checkout "${name}" "${include}"
+            (
+                cd "${name}" || die "failed to enter library directory: ${name}"
+                if [[ -n "$keep" ]]; then
+                    # Use merge strategy with keep option
+                    git pull --no-rebase -X "$keep" origin HEAD &>/dev/null ||
+                        die "failed to update library: ${name}"
+                else
+                    # Default: rebase for clean history
+                    git pull --rebase origin HEAD &>/dev/null ||
+                        die "failed to update library: ${name}"
+                fi
+                success "updated: ${name}"
+            )
+        fi
+    fi
+}
+
+#######################################
+# Warn about git repositories not in configuration
+# Arguments:
+#   $@ - Array of configured library section names
+# Outputs:
+#   Warnings for unconfigured repositories with removal instructions
+# Returns:
+#   0 on success
+#######################################
+clean_up_libraries() {
+    local -a config_sections=("$@")
+    local dir
+
+    # Build lookup table for configured libraries
+    local -A is_configured
+    local section
+    for section in "${config_sections[@]}"; do
+        is_configured["$section"]=1
+    done
+
+    # Check each subdirectory
+    for dir in */; do
+        dir=${dir%/}
+
+        # Skip non-git directories
+        [[ -d ${dir}/.git ]] || 
+            continue
+
+        # Warn if not configured
+        if [[ ! -v is_configured["$dir"] ]]; then
+            warning "library '${dir}' is not in .sliver.toml"
+            info "remove it manually, run: rm -rf ${dir}"
+        fi
+    done
+}
+
+#######################################
+# Main sync command implementation
+#######################################
+cmd_sync() {
+    verify_yq
+    [[ -f "${CONFIG_FILE}" ]] || die "configuration file not found: ${CONFIG_FILE}"
+
+    local target_library="${1:-}"
+
+    # If a specific library was requested, sync only that one
+    if [[ -n "$target_library" ]]; then
+        # Verify the library exists in config
+        local -a config_sections=()
+        mapfile -t config_sections < <(get_config_sections)
+
+        local found=0
+        for section in "${config_sections[@]}"; do
+            if [[ "${section}" == "${target_library}" ]]; then
+                found=1
+                break
+            fi
+        done
+
+        [[ ${found} -eq 0 ]] && die "library '${target_library}' not found in ${CONFIG_FILE}"
+
+        info "synchronizing library: ${target_library}"
+        sync_library "${target_library}"
+        return 0
+    fi
+
+    # Sync all libraries
+    info "synchronizing library"
+
+    # Get desired state from config
+    local -a config_sections=()
+    mapfile -t config_sections < <(get_config_sections)
+
+    # Sync each configured library
+    for section in "${config_sections[@]}"; do
+        sync_library "${section}"
+    done
+
+    # Check for libraries not in config
+    clean_up_libraries "${config_sections[@]}"
+
+    success "synchronization done"
+}
+
+#######################################
+# Main entry point
+#######################################
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 0
+    fi
+
+    local command="$1"
+    shift
+
+    case "${command}" in
+    sync)
+        cmd_sync "$@"
+        ;;
+    -h | --help | help)
+        usage
+        exit 0
+        ;;
+    *)
+        echo "unknown command: ${command}" >&2
+        echo >&2
+        usage
+        exit 1
+        ;;
+    esac
+}
+
+main "$@"
